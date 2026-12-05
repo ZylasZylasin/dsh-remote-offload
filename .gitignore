@@ -1,0 +1,27 @@
+# ── 构建产物 ──
+*.exe
+*.syso
+strong-side/installer/payload/*
+!strong-side/installer/payload/.gitkeep
+
+# ── 依赖 ──
+node_modules/
+
+# ── 运行时数据（强机数据目录 / 弱机令牌与状态）──
+*.log
+config.json
+trust.json
+toolchain.json
+data-dir.txt
+remote-offload.json
+remote-offload-status.json
+
+# ── 编辑器 / 系统 ──
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# ── 构建输出 ──
+dist/

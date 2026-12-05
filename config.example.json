@@ -1,0 +1,17 @@
+{
+  "_comment": "示例配置，仅用于说明字段含义。程序首次启动会在数据目录自动生成真正的 config.json；token 由程序生成，请勿在此填写任何真实令牌。",
+
+  "port": 47821,
+  "udpPort": 47822,
+  "token": "",
+
+  "workspaceRoot": "D:\\dsh-remote\\work",
+  "permission": "workspace",
+  "approvalTimeoutSec": 120,
+  "trustWindowMin": 120,
+  "jobTimeoutMin": 120,
+
+  "blenderPath": "",
+  "maxConcurrent": 1,
+  "hostName": ""
+}

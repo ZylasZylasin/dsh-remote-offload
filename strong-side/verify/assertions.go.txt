@@ -1,0 +1,238 @@
+package main
+
+// 强机程序的断言回归。被测函数由 extract.py 从 src/*.go 原文抽取，
+// 这里只补上它们依赖的正则变量和断言本体。
+//
+// 平台无关的部分（路径判定、glob、清洗规则）在 Linux 上跑；
+// 依赖 Windows API 的部分（托盘、进程、注册表）无法在这里覆盖。
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+var pass, fail int
+
+// appDir 是强机侧数据目录，validWorkspaceRoot 会引用它；这里给一个固定值
+// 以便抽取出的函数能在 Linux 上编译。
+var appDir = `C:/Users/u/AppData/Local/dsh-remote-data`
+
+func check(name string, got, want any) {
+	if fmt.Sprintf("%v", got) == fmt.Sprintf("%v", want) {
+		pass++
+		return
+	}
+	fail++
+	fmt.Printf("FAIL %s\n     期望 %v\n     实得 %v\n", name, want, got)
+}
+
+func escapes(cmd, root, base string) bool {
+	_, bad := findEscapingPath(cmd, root, base)
+	return bad
+}
+
+func setup() (root, outside string) {
+	base, err := os.MkdirTemp("", "vt-*")
+	if err != nil {
+		panic(err)
+	}
+	root = filepath.Join(base, "ws")
+	outside = filepath.Join(base, "outside")
+	_ = os.MkdirAll(root, 0o755)
+	_ = os.MkdirAll(outside, 0o755)
+	_ = os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o644)
+
+	// 指向工作区外的联接（Linux 上用符号链接模拟 Windows 的 junction）
+	_ = os.Symlink(outside, filepath.Join(root, "escape"))
+	// 指向工作区内的联接，应当放行
+	_ = os.MkdirAll(filepath.Join(root, "real"), 0o755)
+	_ = os.Symlink(filepath.Join(root, "real"), filepath.Join(root, "inside"))
+	return
+}
+
+func main() {
+	root, outside := setup()
+
+	// ---- withinRoot ----
+	check("withinRoot 本身", withinRoot(root, root), true)
+	check("withinRoot 子路径", withinRoot(root, filepath.Join(root, "a", "b")), true)
+	check("withinRoot 不存在的子路径", withinRoot(root, filepath.Join(root, "nope", "x.txt")), true)
+	check("withinRoot 兄弟目录", withinRoot(root, root+"2"), false)
+	check("withinRoot 上跳", withinRoot(root, filepath.Join(root, "..", "x")), false)
+	check("withinRoot 指到外面", withinRoot(root, outside), false)
+	check("withinRoot 外部文件", withinRoot(root, filepath.Join(outside, "secret.txt")), false)
+
+	// junction / 符号链接逃逸：字符串前缀完全合法，真实路径在外面
+	check("withinRoot 穿透联接", withinRoot(root, filepath.Join(root, "escape", "x.txt")), false)
+	check("withinRoot 联接本身", withinRoot(root, filepath.Join(root, "escape")), false)
+	check("withinRoot 内部联接放行", withinRoot(root, filepath.Join(root, "inside", "y.txt")), true)
+
+	// 快速版只做字符串比较，热循环用；它必须仍然拦住 ..
+	check("withinRootFast 正常", withinRootFast(root, filepath.Join(root, "a")), true)
+	check("withinRootFast 上跳", withinRootFast(root, filepath.Join(root, "..", "x")), false)
+
+	// ---- findEscapingPath ----
+	base := filepath.Join(root, "proj")
+	_ = os.MkdirAll(base, 0o755)
+	check("命令无路径", escapes(`blender -b scene.blend -o //renders/`, root, base), false)
+	check("相对上跳仍在工作区内", escapes(`cd ..\src`, root, base), false)
+	check("相对上跳出工作区", escapes(`copy ..\..\Windows\x.txt .`, root, base), true)
+
+	// 绝对路径的判定规则是 Windows 形态的（盘符 / UNC），
+	// 所以这一组用固定的 Windows 路径字符串来测，不依赖 Linux 上的真实文件。
+	wroot := `C:\ws`
+	wbase := `C:\ws\proj`
+	check("绝对路径指到不存在的位置", escapes(`tool C:\nope\missing.exe`, wroot, wbase), true)
+	check("绝对路径指到工作区内", escapes(`tool C:\ws\proj\out\a.exe`, wroot, wbase), false)
+	check("引号里的带空格外部路径", escapes(`x "C:\Program Files\Foo\foo.exe"`, wroot, wbase), true)
+	check("引号里的工作区内路径", escapes(`x "C:\ws\proj\a b.exe"`, wroot, wbase), false)
+	check("UNC 路径", escapes(`type \\nas\share\a.txt`, wroot, wbase), true)
+
+	// ---- 正斜杠 / 环境变量形式的绝对路径 ----
+	os.Setenv("DSH_TEST_OUT", `C:\Users\Public`)
+	check("正斜杠盘符路径", escapes(`copy C:/Windows/win.ini .`, wroot, wbase), true)
+	check("反斜杠盘符路径", escapes(`copy C:\Windows\win.ini .`, wroot, wbase), true)
+	check("%VAR% 展开后越界", escapes(`copy %DSH_TEST_OUT%\x.txt .`, wroot, wbase), true)
+	check("$env: 展开后越界", escapes(`copy $env:DSH_TEST_OUT\x.txt .`, wroot, wbase), true)
+	check("引号里的嵌套命令越界", escapes(`cmd /c "copy C:\Windows\win.ini ."`, wroot, wbase), true)
+	check("引号里的工作区路径放行", escapes(`cmd /c "copy C:\ws\proj\a.txt ."`, wroot, wbase), false)
+
+	// ---- badArtifactGlob ----
+	for _, tc := range []struct {
+		g    string
+		want bool
+	}{
+		{"build/**", false},
+		{"app/build/outputs/apk/**/*.apk", false},
+		{"*.exe", false},
+		{"", true},
+		{"../x", true},
+		{"a/../../b", true},
+		{`C:\x`, true},
+		{`\\server\share`, true},
+		{"/abs/x", true},
+	} {
+		check("badArtifactGlob "+tc.g, badArtifactGlob(tc.g), tc.want)
+	}
+
+	// ---- globToRegexp ----
+	check("glob **/ 匹配浅层", globToRegexp("dist/**").MatchString("dist/a/b.js"), true)
+	check("glob **/ 匹配深层", globToRegexp("app/build/outputs/apk/**/*.apk").MatchString("app/build/outputs/apk/debug/app.apk"), true)
+	check("glob * 不跨目录", globToRegexp("build/*.exe").MatchString("build/sub/a.exe"), false)
+	check("glob * 同层", globToRegexp("build/*.exe").MatchString("build/a.exe"), true)
+	check("glob 点号转义", globToRegexp("a/b.txt").MatchString("a/bXtxt"), false)
+
+	// ---- globBaseDir ----
+	check("globBaseDir 目录", globBaseDir("target/release/*.exe"), "target/release")
+	check("globBaseDir **", globBaseDir("build/**"), "build")
+	check("globBaseDir 无目录", globBaseDir("*.exe"), ".")
+	check("globBaseDir 具体文件", globBaseDir("a/b/c.txt"), "a/b")
+
+	// ---- sanitizeSegment ----
+	check("保留名", sanitizeSegment("CON"), "_CON")
+	check("保留名小写", sanitizeSegment("nul"), "_nul")
+	check("结尾点", sanitizeSegment("abc."), "abc")
+	check("结尾空格", sanitizeSegment("abc "), "abc")
+	check("中文保留", sanitizeSegment("中文名"), "中文名")
+	check("空格转下划线", sanitizeSegment("a b"), "a_b")
+	check("非法字符丢弃", sanitizeSegment(`a:b*c`), "abc")
+	check("空", sanitizeSegment("   "), "unnamed")
+	check("只有点", sanitizeSegment("..."), "unnamed")
+	long := sanitizeSegment(strings.Repeat("字", 200))
+	check("长名按字符截断", utf8.RuneCountInString(long), 64)
+	check("截断后仍是合法 UTF-8", utf8.ValidString(long), true)
+
+	// ---- psQuote ----
+	check("psQuote 转义单引号", psQuote("a'b"), "'a''b'")
+	check("psQuote 美元符不展开", psQuote("$env:X"), "'$env:X'")
+
+	// ---- escapePropsPath ----
+	check("props 路径", escapePropsPath(`C:\Keys\a.jks`), `C\:\\Keys\\a.jks`)
+	check("props 无盘符", escapePropsPath(`a\b`), `a\\b`)
+
+	// ---- hasDotDot ----
+	check("zip 上跳", hasDotDot("a/../b"), true)
+	check("zip 反斜杠上跳", hasDotDot(`..\b`), true)
+	check("zip 正常", hasDotDot("a/b/c.txt"), false)
+	check("zip 文件名带点点", hasDotDot("a..b/c"), false)
+
+	// ---- normalizeCmd / trustKey ----
+	check("命令空白归一", normalizeCmd("gradlew   assembleDebug\t--no-daemon"), "gradlew assembleDebug --no-daemon")
+	r1, p1 := trustKey(`C:\WS\proj`, "workspace")
+	r2, p2 := trustKey(`c:\ws\proj`, "workspace")
+	check("信任键大小写无关", r1 == r2 && p1 == p2, true)
+
+	// ---- 本轮静态审查新增逻辑 ----
+
+	// HMAC 域分隔：两类签名消息必须处于不同的域，前缀不能相同或互为子串，
+	// 否则 /api/verify 会被当成广播签名预言机。
+	check("签名域前缀不同", sigDomainBeacon != sigDomainVerify, true)
+	check("广播域前缀值", sigDomainBeacon, "dsh-beacon-v2|")
+	check("验证域前缀值", sigDomainVerify, "dsh-verify-v2|")
+
+	// validJobID：只放行生成形态，挡住 .. 与分隔符
+	check("任务ID合法", validJobID("proj-a1b2c3"), true)
+	check("任务ID下划线", validJobID("job_01"), true)
+	check("任务ID上跳", validJobID(".."), false)
+	check("任务ID带斜杠", validJobID("a/b"), false)
+	check("任务ID带反斜杠", validJobID(`a\b`), false)
+	check("任务ID带冒号", validJobID("C:x"), false)
+	check("任务ID超长", validJobID(strings.Repeat("a", 129)), false)
+
+	// clientIP：去端口
+	check("来源IP去端口", clientIP("192.168.1.5:54321"), "192.168.1.5")
+	check("来源IP无端口", clientIP("10.0.0.1"), "10.0.0.1")
+
+	// badZipEntry：保留设备名与 ADS
+	check("zip设备名CON", badZipEntry("CON"), true)
+	check("zip设备名带扩展名", badZipEntry("dir/NUL.txt"), true)
+	check("zip设备名COM1", badZipEntry("COM1"), true)
+	check("zip数据流ADS", badZipEntry("a.txt:evil"), true)
+	check("zip正常文件", badZipEntry("src/main.go"), false)
+	check("zip普通带点名", badZipEntry("a..b/c.go"), false)
+
+	// escapePropsValue：注入的换行/分隔符必须被转义，不含真实换行
+	ev := escapePropsValue("x\ny=a:b\\c")
+	check("props值转义无真实换行", strings.ContainsAny(ev, "\r\n"), false)
+	check("props值转义换行", strings.Contains(ev, `\n`), true)
+	check("props值转义等号", strings.Contains(ev, `\=`), true)
+	check("props值转义冒号", strings.Contains(ev, `\:`), true)
+	check("props值转义反斜杠", strings.Contains(ev, `\\`), true)
+
+	// bareDotDotRe：裸 .. 是独立 token 才匹配，不误伤普通文件名
+	check("裸上跳独立", bareDotDotRe.MatchString("cd .. & cd .."), true)
+	check("裸上跳行尾", bareDotDotRe.MatchString("cd .."), true)
+	check("裸上跳带斜杠的交给dotDotRe", bareDotDotRe.MatchString(`..\foo`), false)
+	check("裸上跳不误伤文件名", bareDotDotRe.MatchString("file..txt"), false)
+	check("裸上跳不误伤version", bareDotDotRe.MatchString("version.."), false)
+
+	// 工作区根目录校验：非绝对、卷根、与数据目录嵌套都要拒绝
+	check("工作区绝对路径合法", validWorkspaceRoot(`C:/work/ws`), true)
+	check("工作区相对路径非法", validWorkspaceRoot(`work\ws`), false)
+	check("工作区盘符根非法", validWorkspaceRoot(`C:\`), false)
+	check("工作区等于数据目录非法", validWorkspaceRoot(appDir), false)
+	check("工作区含数据目录非法", validWorkspaceRoot(`C:/Users/u/AppData/Local`), false)
+	check("工作区在数据目录内非法", validWorkspaceRoot(`C:/Users/u/AppData/Local/dsh-remote-data/sub`), false)
+
+	// looksAbsWin 平台无关判断
+	check("looksAbsWin盘符", looksAbsWin(`C:\x`), true)
+	check("looksAbsWin正斜杠", looksAbsWin("D:/x"), true)
+	check("looksAbsWin UNC", looksAbsWin(`\\srv\share`), true)
+	check("looksAbsWin相对", looksAbsWin(`foo\bar`), false)
+
+	// unicode 包被 sanitizeSegment 用到，确认它真的被链接进来
+	_ = unicode.IsLetter('a')
+	_ = net.JoinHostPort // net 被 clientIP 用到
+
+	fmt.Printf("\n通过 %d 项，失败 %d 项\n", pass, fail)
+	if fail > 0 {
+		os.Exit(1)
+	}
+}

@@ -1,0 +1,10 @@
+- insert:
+    - id: remote-offload
+      name: 'dsh-plugin-remote-offload'
+      config:
+        udpPort: 45718
+        httpPort: 45717
+        peers: []
+        defaultPermission: workspace
+        renderDir: renders
+        buildDir: builds
